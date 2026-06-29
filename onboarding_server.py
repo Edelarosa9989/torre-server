@@ -8,9 +8,7 @@ import hmac
 import json
 import os
 import bcrypt
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
+import resend
 from datetime import date
 import requests
 
@@ -21,15 +19,17 @@ app = Flask(__name__)
 # ============================================================
 WEBHOOK_SECRET    = os.environ.get("WEBHOOK_SECRET", "")
 STREAMLIT_APP_URL = os.environ.get("STREAMLIT_APP_URL", "https://torre-regsan.streamlit.app")
-GMAIL_USER        = os.environ.get("GMAIL_USER", "")
-GMAIL_PASSWORD    = os.environ.get("GMAIL_PASSWORD", "")
-STREAMLIT_TOKEN   = os.environ.get("STREAMLIT_TOKEN", "")  # Para actualizar secrets via API
+GITHUB_TOKEN      = os.environ.get("GITHUB_TOKEN", "")
+GITHUB_REPO       = os.environ.get("GITHUB_REPO", "Edelarosa9989/torre-regsan")
+RESEND_API_KEY    = os.environ.get("RESEND_API_KEY", "")
+
+resend.api_key = RESEND_API_KEY
 
 # Planes y sus configuraciones
 PLANES = {
-    "Torre REGSAN Pro — Plan Basic":      {"plan": "Basic",      "productos": 25,   "paises": 1,  "usuarios": 1},
-    "Torre REGSAN Pro — Plan Pro":        {"plan": "Premium",    "productos": 150,  "paises": 3,  "usuarios": 5},
-    "Torre REGSAN Pro — Plan Enterprise": {"plan": "Enterprise", "productos": 9999, "paises": 99, "usuarios": 99},
+    "torre regsan pro — plan basic":      {"plan": "Basic",      "productos": 25},
+    "torre regsan pro — plan pro":        {"plan": "Premium",    "productos": 150},
+    "torre regsan pro — plan enterprise": {"plan": "Enterprise", "productos": 9999},
 }
 
 # ============================================================
@@ -37,7 +37,7 @@ PLANES = {
 # ============================================================
 def verificar_webhook(payload_bytes, signature):
     if not WEBHOOK_SECRET:
-        return True  # En desarrollo sin secret
+        return True
     expected = hmac.new(
         WEBHOOK_SECRET.encode(),
         payload_bytes,
@@ -51,7 +51,7 @@ def verificar_webhook(payload_bytes, signature):
 def generar_usuario(nombre_empresa):
     base = nombre_empresa.lower()
     base = ''.join(c for c in base if c.isalnum() or c == '_')
-    base = base[:15] if len(base) > 15 else base
+    base = base[:12] if len(base) > 12 else base
     return f"{base}_{date.today().strftime('%m%d')}"
 
 def generar_password():
@@ -63,30 +63,20 @@ def hash_password(pw):
     return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
 
 # ============================================================
-# ACTUALIZAR SECRETS DE STREAMLIT
+# CREAR USUARIO EN GITHUB
 # ============================================================
-def actualizar_streamlit_secrets(usuario, datos):
-    """
-    Actualiza el archivo usuarios.json en GitHub para que
-    Streamlit Cloud lo detecte en el próximo arranque.
-    En producción esto se hace via GitHub API.
-    """
+def crear_usuario_github(usuario, datos):
     try:
-        github_token = os.environ.get("GITHUB_TOKEN", "")
-        repo         = os.environ.get("GITHUB_REPO", "Edelarosa9989/torre-regsan")
-
-        if not github_token:
-            print("⚠️ Sin GITHUB_TOKEN, usuario no creado en Streamlit")
+        if not GITHUB_TOKEN:
+            print("⚠️ Sin GITHUB_TOKEN")
             return False
 
-        # Obtener secrets actuales de Streamlit via API de GitHub
-        url = f"https://api.github.com/repos/{repo}/contents/usuarios.json"
+        url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/usuarios.json"
         headers = {
-            "Authorization": f"token {github_token}",
+            "Authorization": f"token {GITHUB_TOKEN}",
             "Accept": "application/vnd.github.v3+json"
         }
 
-        # Leer archivo actual
         resp = requests.get(url, headers=headers)
         if resp.status_code == 200:
             import base64
@@ -96,19 +86,14 @@ def actualizar_streamlit_secrets(usuario, datos):
             contenido = {}
             sha = None
 
-        # Agregar nuevo usuario
         contenido[usuario] = datos
 
-        # Subir archivo actualizado
         import base64
         nuevo_contenido = base64.b64encode(
             json.dumps(contenido, indent=4, ensure_ascii=False).encode()
         ).decode()
 
-        body = {
-            "message": f"Nuevo cliente: {usuario}",
-            "content": nuevo_contenido,
-        }
+        body = {"message": f"Nuevo cliente: {usuario}", "content": nuevo_contenido}
         if sha:
             body["sha"] = sha
 
@@ -116,30 +101,21 @@ def actualizar_streamlit_secrets(usuario, datos):
         return resp.status_code in [200, 201]
 
     except Exception as e:
-        print(f"❌ Error actualizando GitHub: {e}")
+        print(f"❌ Error GitHub: {e}")
         return False
 
 # ============================================================
-# ENVIAR EMAIL DE BIENVENIDA
+# ENVIAR EMAIL CON RESEND
 # ============================================================
 def enviar_email_bienvenida(email_cliente, nombre_empresa, usuario, password, plan):
-    if not GMAIL_USER or not GMAIL_PASSWORD:
-        print("⚠️ Sin credenciales de email")
-        return False
-
     try:
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = "🗼 Bienvenido a Torre REGSAN Pro — Tus credenciales de acceso"
-        msg["From"]    = GMAIL_USER
-        msg["To"]      = email_cliente
-
         bono = ""
         if plan in ["Premium", "Enterprise"]:
             bono = """
             <div style='background:#d1fae5; border:1px solid #86efac; border-radius:8px; padding:16px; margin:20px 0;'>
                 <strong>🎁 Tu bono de bienvenida está activado</strong><br>
-                Nos estaremos comunicando contigo en las próximas 24-48 horas para coordinar
-                a tus 2 asistentes de datos que configurarán tu cuenta durante 3 días.
+                Nos contactaremos en las próximas 24-48 horas para coordinar
+                tus 2 asistentes de datos que configurarán tu cuenta durante 3 días.
             </div>
             """
 
@@ -151,11 +127,11 @@ def enviar_email_bienvenida(email_cliente, nombre_empresa, usuario, password, pl
             </div>
 
             <p>Hola <strong>{nombre_empresa}</strong>,</p>
-            <p>Tu suscripción al <strong>Plan {plan}</strong> está activa. Aquí están tus credenciales de acceso:</p>
+            <p>Tu suscripción al <strong>Plan {plan}</strong> está activa. Aquí están tus credenciales:</p>
 
             <div style='background:#f8fafc; border:2px solid #e2e8f0; border-radius:12px; padding:24px; margin:24px 0; text-align:center;'>
                 <p style='margin:0 0 8px; color:#64748b; font-size:0.9rem;'>URL DE ACCESO</p>
-                <a href='{STREAMLIT_APP_URL}' style='color:#0f2747; font-weight:700; font-size:1.1rem;'>{STREAMLIT_APP_URL}</a>
+                <a href='{STREAMLIT_APP_URL}' style='color:#0f2747; font-weight:700;'>{STREAMLIT_APP_URL}</a>
                 <hr style='margin:16px 0; border-color:#e2e8f0;'>
                 <p style='margin:0 0 4px; color:#64748b; font-size:0.9rem;'>USUARIO</p>
                 <p style='font-size:1.3rem; font-weight:800; color:#0f2747; margin:0 0 16px;'>{usuario}</p>
@@ -175,17 +151,18 @@ def enviar_email_bienvenida(email_cliente, nombre_empresa, usuario, password, pl
         </body></html>
         """
 
-        msg.attach(MIMEText(html, "html"))
-
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login(GMAIL_USER, GMAIL_PASSWORD)
-            server.sendmail(GMAIL_USER, email_cliente, msg.as_string())
+        resend.Emails.send({
+            "from": "onboarding@resend.dev",
+            "to": email_cliente,
+            "subject": "🗼 Bienvenido a Torre REGSAN Pro — Tus credenciales de acceso",
+            "html": html
+        })
 
         print(f"✅ Email enviado a {email_cliente}")
         return True
 
     except Exception as e:
-        print(f"❌ Error enviando email: {e}")
+        print(f"❌ Error Resend: {e}")
         return False
 
 # ============================================================
@@ -203,33 +180,29 @@ def webhook():
         data       = json.loads(payload_bytes)
         event_name = data.get("meta", {}).get("event_name", "")
 
-        print(f"📨 Evento recibido: {event_name}")
+        print(f"📨 Evento: {event_name}")
 
         if event_name == "order_created":
-            orden      = data.get("data", {}).get("attributes", {})
-            first_name = orden.get("user_name", "Cliente").split()[0]
-            email      = orden.get("user_email", "")
-            producto   = orden.get("first_order_item", {}).get("product_name", "")
+            orden          = data.get("data", {}).get("attributes", {})
+            nombre_empresa = orden.get("user_name", "Cliente")
+            email          = orden.get("user_email", "")
+            producto       = orden.get("first_order_item", {}).get("product_name", "").lower()
 
             # Detectar plan
-            config_plan = None
+            config_plan = {"plan": "Basic", "productos": 25}
             for nombre_plan, config in PLANES.items():
-                if nombre_plan.lower() in producto.lower():
+                if nombre_plan in producto:
                     config_plan = config
                     break
 
-            if not config_plan:
-                config_plan = PLANES["Torre REGSAN Pro — Plan Basic"]
-
             # Generar credenciales
-            nombre_empresa = orden.get("user_name", first_name)
-            empresa_id     = generar_usuario(nombre_empresa)
-            password       = generar_password()
-            pw_hash        = hash_password(password)
+            usuario  = generar_usuario(nombre_empresa)
+            password = generar_password()
+            pw_hash  = hash_password(password)
 
             datos_usuario = {
                 "password_hash":  pw_hash,
-                "empresa_id":     empresa_id,
+                "empresa_id":     usuario,
                 "nombre_empresa": nombre_empresa,
                 "plan":           config_plan["plan"],
                 "email":          email,
@@ -237,19 +210,14 @@ def webhook():
                 "activo":         True
             }
 
-            # Crear usuario en GitHub
-            creado = actualizar_streamlit_secrets(empresa_id, datos_usuario)
+            creado  = crear_usuario_github(usuario, datos_usuario)
+            enviado = enviar_email_bienvenida(email, nombre_empresa, usuario, password, config_plan["plan"])
 
-            # Enviar email
-            enviado = enviar_email_bienvenida(
-                email, nombre_empresa, empresa_id, password, config_plan["plan"]
-            )
-
-            print(f"✅ Procesado: {empresa_id} | Creado: {creado} | Email: {enviado}")
-            return jsonify({"status": "ok", "usuario": empresa_id}), 200
+            print(f"✅ {usuario} | GitHub: {creado} | Email: {enviado}")
+            return jsonify({"status": "ok", "usuario": usuario}), 200
 
     except Exception as e:
-        print(f"❌ Error procesando webhook: {e}")
+        print(f"❌ Error: {e}")
         return jsonify({"error": str(e)}), 500
 
     return jsonify({"status": "ignorado"}), 200
